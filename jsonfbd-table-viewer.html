@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JSONFBD Table Viewer</title>
+<style>
+:root{color-scheme:light;--ink:#162a35;--muted:#49616c;--line:#d5e0e4;--accent:#075e57;--paper:#fff}
+*{box-sizing:border-box}
+body{margin:0;background:#edf3f4;color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+main{max-width:1500px;margin:auto;padding:clamp(16px,4vw,54px)}
+h1{margin:0 0 6px;font-size:clamp(30px,5vw,50px);line-height:1.1;letter-spacing:-.035em}
+p{margin:0;color:var(--muted)}
+.picker{display:flex;flex-wrap:wrap;gap:12px 20px;align-items:center;margin:24px 0 12px;padding:20px;border:1px dashed #86a8ad;border-radius:14px;background:var(--paper)}
+.picker.dragging{background:#d4eeea;border-color:var(--accent)}
+.pick,button,select{font:inherit;font-weight:650;border:1px solid var(--line);border-radius:8px;padding:7px 13px;background:white;color:var(--ink);cursor:pointer}
+.pick{text-decoration:none;background:var(--accent);color:white;border-color:var(--accent)}
+input[type=file]{position:absolute;width:1px;height:1px;opacity:0}
+input:focus-visible + .pick, button:focus-visible,summary:focus-visible{outline:3px solid #218d83;outline-offset:3px}
+button:disabled{opacity:.45;cursor:default}
+#status{margin:12px 0;overflow-wrap:anywhere}
+#status.error{color:#a12525}
+.group{margin:10px 0 18px;min-width:0}
+h2{font-size:19px;margin:0 0 7px;overflow-wrap:anywhere}
+.scroll{max-width:100%;overflow:auto;border:1px solid var(--line);border-radius:10px;background:white}
+table{width:100%;border-collapse:collapse;text-align:left}
+th,td{padding:9px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+th{background:#e0eeed;overflow-wrap:anywhere}
+tbody tr:last-child td{border-bottom:0}
+tbody tr:nth-child(even){background:#f7fafb}
+td{white-space:pre-wrap;overflow-wrap:anywhere}
+td:has(details){min-width:145px}
+summary{font-weight:650;color:var(--accent);cursor:pointer;white-space:normal}
+details .group{margin:8px 0 0}
+.marker,.count{color:var(--muted);font-size:13px}
+nav{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px}
+</style>
+</head>
+<body>
+<main>
+  <h1>JSONFBD Table Viewer</h1>
+  <p>View a JSONFBD file or convert a standard JSON file.</p>
+  <div class="picker" id="picker">
+    <label for="mode">Mode</label>
+    <select id="mode">
+      <option value="view">View JSONFBD</option>
+      <option value="convert">Convert JSON to JSONFBD</option>
+    </select>
+    <input id="file" type="file" accept=".json,.jsonfbd,application/json">
+    <label class="pick" for="file">Choose file</label>
+    <p>Or drop a file here. Processing stays in this browser.</p>
+  </div>
+  <p id="status" role="status" aria-live="polite"></p>
+  <a id="download" class="pick" hidden>Download JSONFBD</a>
+  <section id="output" aria-label="Decoded JSONFBD data"></section>
+</main>
+<script src="./jsonfbd-1.0.1.js"></script>
+<script>
+'use strict';
+
+const pageSize = 25;
+const input = document.getElementById('file');
+const picker = document.getElementById('picker');
+const status = document.getElementById('status');
+const output = document.getElementById('output');
+const mode = document.getElementById('mode');
+const download = document.getElementById('download');
+let downloadUrl;
+let selection = 0;
+
+function element(tag, value, className) {
+  const node = document.createElement(tag);
+  if (value !== undefined) node.textContent = value;
+  if (className) node.className = className;
+  return node;
+}
+
+function isObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function appendValue(cell, value) {
+  if (value !== null && typeof value === 'object') {
+    const array = Array.isArray(value);
+    const size = array ? value.length : Object.keys(value).length;
+    const details = element('details');
+    details.append(element('summary', array ? `Array (${size})` : `Object (${size})`));
+    details.addEventListener('toggle', () => {
+      if (details.open && details.childElementCount === 1) {
+        details.append(renderTable(value));
+      }
+    });
+    cell.append(details);
+    return;
+  }
+  if (value === undefined || value === null || value === '') {
+    const label = value === undefined ? '—' : value === null ? 'null' : '""';
+    cell.append(element('span', label, 'marker'));
+    return;
+  }
+  cell.textContent = String(value);
+}
+
+function renderTable(value, title) {
+  const group = element('div', undefined, 'group');
+  if (title !== undefined) group.append(element('h2', title || '""'));
+  let headers, count, rowAt;
+  if (Array.isArray(value)) {
+    const keys = new Set();
+    let hasOther = false;
+    for (const item of value) {
+      if (isObject(item)) {
+        for (const key of Object.keys(item)) keys.add(key);
+      }
+      else hasOther = true;
+    }
+    const fields = [...keys];
+    const recordColumns = fields.length > 0;
+    let rowHeader = 'Row';
+    while (keys.has(rowHeader)) rowHeader += ' (index)';
+    headers = [rowHeader, ...fields];
+    if (hasOther || !recordColumns) {
+      let valueHeader = 'Value';
+      while (keys.has(valueHeader)) valueHeader += ' (item)';
+      headers.push(valueHeader);
+    }
+    count = value.length;
+    rowAt = index => {
+      const item = value[index];
+      const record = isObject(item);
+      const row = [index + 1, ...fields.map(key =>
+        record && Object.hasOwn(item, key) ? item[key] : undefined
+      )];
+      if (hasOther || !recordColumns) row.push(record && recordColumns ? undefined : item);
+      return row;
+    };
+  }
+  else if (isObject(value)) {
+    const entries = Object.entries(value);
+    headers = ['Property', 'Value'];
+    count = entries.length;
+    rowAt = index => entries[index];
+  }
+  else {
+    headers = ['Value'];
+    count = 1;
+    rowAt = () => [value];
+  }
+
+  const scroll = element('div', undefined, 'scroll');
+  scroll.tabIndex = 0;
+  scroll.setAttribute('role', 'region');
+  scroll.setAttribute('aria-label', title || 'Scrollable data table');
+  const table = element('table');
+  const headRow = table.createTHead().insertRow();
+  for (const header of headers) {
+    const cell = element('th', header || '""');
+    cell.scope = 'col';
+    headRow.append(cell);
+  }
+  const body = table.createTBody();
+  scroll.append(table);
+  group.append(scroll);
+
+  let page = 0;
+  const nav = element('nav');
+  nav.setAttribute('aria-label', 'Table pages');
+  const previous = element('button', 'Previous');
+  const next = element('button', 'Next');
+  const range = element('span', undefined, 'count');
+  range.setAttribute('aria-live', 'polite');
+  nav.append(previous, next, range);
+  if (count > pageSize) group.append(nav);
+
+  function showPage() {
+    body.replaceChildren();
+    const start = page * pageSize;
+    const end = Math.min(start + pageSize, count);
+    if (count === 0) {
+      const cell = body.insertRow().insertCell();
+      cell.colSpan = headers.length;
+      cell.textContent = Array.isArray(value) ? 'Empty array' : 'Empty object';
+    }
+    for (let index = start; index < end; index++) {
+      const row = body.insertRow();
+      for (const field of rowAt(index)) appendValue(row.insertCell(), field);
+    }
+    range.textContent = `${start + 1}–${end} of ${count}`;
+    previous.disabled = page === 0;
+    next.disabled = end === count;
+  }
+
+  previous.addEventListener('click', () => { page--; showPage(); });
+  next.addEventListener('click', () => { page++; showPage(); });
+  showPage();
+  return group;
+}
+
+function showData(data) {
+  const fragment = document.createDocumentFragment();
+  if (isObject(data)) {
+    const entries = Object.entries(data);
+    const arrays = entries.filter(([, value]) => Array.isArray(value));
+    if (arrays.length) {
+      const properties = entries.filter(([, value]) => !Array.isArray(value));
+      if (properties.length) fragment.append(renderTable(Object.fromEntries(properties), 'Properties'));
+      for (const [key, value] of arrays) fragment.append(renderTable(value, key));
+    }
+    else fragment.append(renderTable(data));
+  }
+  else fragment.append(renderTable(data));
+  output.replaceChildren(fragment);
+}
+
+async function openFile(file) {
+  const request = ++selection;
+  const converting = mode.value === 'convert';
+  download.hidden = true;
+  download.removeAttribute('href');
+  if (downloadUrl) {
+    URL.revokeObjectURL(downloadUrl);
+    downloadUrl = undefined;
+  }
+  status.className = '';
+  status.textContent = `Reading ${file.name}…`;
+  output.replaceChildren();
+  try {
+    const contents = await file.text();
+    if (request !== selection) return;
+    if (converting) {
+      const encoded = stringifyJSONFBD(contents);
+      showData(parseJSONFBD(encoded));
+      const blob = new Blob([encoded], {type: 'application/json'});
+      const baseName = file.name.replace(/\.json$/i, '');
+      download.download = `${baseName}.jsonfbd.json`;
+      downloadUrl = URL.createObjectURL(blob);
+      download.href = downloadUrl;
+      download.hidden = false;
+      status.textContent = `${file.name} converted. Input: ${file.size.toLocaleString()} bytes. JSONFBD: ${blob.size.toLocaleString()} bytes.`;
+    }
+    else {
+      showData(parseJSONFBD(contents));
+      status.textContent = file.name;
+    }
+  }
+  catch (error) {
+    if (request !== selection) return;
+    status.className = 'error';
+    status.textContent = `Could not open ${file.name}. ${error.message}`;
+  }
+}
+
+input.addEventListener('change', () => {
+  if (input.files.length) openFile(input.files[0]);
+  input.value = '';
+});
+picker.addEventListener('dragover', event => {
+  event.preventDefault();
+  picker.classList.add('dragging');
+});
+picker.addEventListener('dragleave', event => {
+  if (!picker.contains(event.relatedTarget)) picker.classList.remove('dragging');
+});
+picker.addEventListener('drop', event => {
+  event.preventDefault();
+  picker.classList.remove('dragging');
+  if (event.dataTransfer.files.length) openFile(event.dataTransfer.files[0]);
+});
+</script>
+</body>
+</html>
